@@ -46,6 +46,7 @@ internal static class Program
         await TestGlobalRateLimit();
         await TestLocalBridge();
         TestProxyParsing();
+        TestNoUpfrontAllocation();
 
         Console.WriteLine(_failures == 0 ? "\n全部通过 ✓" : $"\n{_failures} 项失败 ✗");
 
@@ -461,6 +462,40 @@ internal static class Program
         Check(c.Error is not null, "不支持的协议应给出错误提示而不是静默生效");
         Check(c.Proxy is null, "解析失败应回落到跟随系统");
 
+        Console.WriteLine();
+    }
+
+    // ---------------------------------------------------------------- 用例 9
+
+    private static void TestNoUpfrontAllocation()
+    {
+        Console.WriteLine("[用例 9] 大文件任务创建时不一次性预分配磁盘");
+
+        var dir = Path.Combine(Path.GetTempPath(), "opendm-test-" + Guid.NewGuid().ToString("n")[..8]);
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "huge.bin");
+        const long total = 8L * 1024 * 1024 * 1024;
+
+        var task = new DownloadTask
+        {
+            Url = "http://127.0.0.1/unused",
+            SavePath = path,
+            TotalBytes = total,
+            SupportsRange = true,
+            Connections = 1,
+            Segments = new List<Segment> { new() { Start = 0, End = total - 1 } }
+        };
+
+        using var http = new HttpClient();
+        using (var job = new DownloadJob(task, () => http, new RateLimiter()))
+        {
+            job.EnsureFile();
+            long len = new FileInfo(path).Length;
+            Check(len == 0, $"8GB 任务创建时不应预占完整大小，实际 {len} 字节");
+            Console.WriteLine($"  8GB 任务创建后磁盘文件 {len} 字节");
+        }
+
+        try { Directory.Delete(dir, true); } catch { }
         Console.WriteLine();
     }
 

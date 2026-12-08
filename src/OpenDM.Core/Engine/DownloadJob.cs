@@ -212,7 +212,7 @@ internal sealed class DownloadJob : IDisposable
         }
     }
 
-    private void EnsureFile()
+    internal void EnsureFile()
     {
         lock (_fileLock)
         {
@@ -221,13 +221,10 @@ internal sealed class DownloadJob : IDisposable
             var dir = Path.GetDirectoryName(_t.SavePath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
+            // 只开句柄。不在开始时一次性 SetLength 到完整大小：大文件会把创建过程卡住。
+            // 未写到的区域交给 NTFS 的稀疏文件机制，真正写到哪个偏移才扩展文件。
             _fs = new FileStream(_t.SavePath, FileMode.OpenOrCreate, FileAccess.Write,
                                  FileShare.Read, 1, FileOptions.None);
-
-            if (_t.TotalBytes > 0 && _fs.Length != _t.TotalBytes)
-            {
-                try { _fs.SetLength(_t.TotalBytes); } catch { }
-            }
         }
     }
 
@@ -236,8 +233,8 @@ internal sealed class DownloadJob : IDisposable
         lock (_fileLock)
         {
             if (_fs is null) throw new InvalidOperationException("文件句柄未就绪");
-            _fs.Position = offset;
-            _fs.Write(buffer, 0, count);
+            // RandomAccess 直接按绝对偏移写，不移动共享流的 Position，也不会为了“补洞”先整段置零。
+            RandomAccess.Write(_fs.SafeFileHandle, buffer.AsSpan(0, count), offset);
         }
     }
 
@@ -248,7 +245,12 @@ internal sealed class DownloadJob : IDisposable
             try
             {
                 _fs?.Flush();
-                if (_t.TotalBytes <= 0 && _fs is not null) _t.TotalBytes = _fs.Length;
+                if (_fs is not null)
+                {
+                    // 长度未知的按实际写入收尾；长度已知的只在最终修一次，避免残留旧数据。
+                    if (_t.TotalBytes <= 0) _t.TotalBytes = _fs.Length;
+                    else if (_fs.Length != _t.TotalBytes) _fs.SetLength(_t.TotalBytes);
+                }
                 _fs?.Dispose();
             }
             catch { }
